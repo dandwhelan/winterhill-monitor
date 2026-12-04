@@ -685,7 +685,7 @@ def page_about():
             </li>
             <li>
                 <strong>Custom Python 3 Telemetry &amp; PSI/SI Parser (<code>scanner.py</code> &amp; <code>matplotlib</code>):</strong>
-                Reads an 8.5-second raw <code>.ts</code> capture from <code>dvr0</code> per multiplex and synchronizes on <code>0x47</code> 188-byte packet boundaries:
+                Reads a raw <code>.ts</code> capture (8.5 seconds by default, set by <code>WINTERHILL_CAPTURE_SECONDS</code>) from <code>dvr0</code> per multiplex and synchronizes on <code>0x47</code> 188-byte packet boundaries:
                 <ul>
                     <li><strong>Bitrate Metering:</strong> Counts packets per PID over a monotonic clock window to calculate exact total multiplex capacity (Mbps), <code>0x1FFF</code> null-packet stuffing headroom, and individual A/V service bitrates (isolating audio/video elementary streams from shared MHEG/DSM-CC carousels).</li>
                     <li><strong>PSI/SI Section Reassembly:</strong> Reconstructs multi-packet MPEG sections to decode the <strong>PAT (<code>0x0000</code>)</strong>, <strong>PMT</strong>, <strong>NIT (<code>0x0010</code> — frequencies, guard intervals, code rates, and UK LCNs)</strong>, <strong>SDT (<code>0x0011</code> — service names, providers, and running status)</strong>, <strong>EIT Now &amp; Next (<code>0x0012</code>)</strong>, <strong>TDT/TOT (<code>0x0014</code> — UTC and UK local time offsets)</strong>, and <strong>Private Sections (<code>0x05</code> — HbbTV AIT URLs &amp; signaling)</strong>.</li>

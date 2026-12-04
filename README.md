@@ -15,3 +15,14 @@ Live dashboard: https://winterhilltxmon.co.uk
 - Reconstructs and decodes MPEG-2 / DVB PSI & SI tables: PAT (`0x0000`), PMT, NIT (`0x0010`), SDT (`0x0011`), EIT Now & Next (`0x0012`), TDT/TOT (`0x0014`), and Private Sections (`0x05`).
 - Probes elementary video and audio stream codec parameters via `ffprobe`.
 - Renders a responsive multi-tab web dashboard served securely over Cloudflare Tunnel.
+
+## Configuration
+Optional environment variables:
+
+| Variable | Used by | Default | Meaning |
+|---|---|---|---|
+| `WINTERHILL_CAPTURE_SECONDS` | `scanner.py` | `8.5` | How long to record each multiplex. Raise it to catch tables that repeat less often. Values are clamped to 1–60 s. |
+| `WINTERHILL_BIND` | `web_server.py` | `127.0.0.1` | Address the dashboard listens on. Set `0.0.0.0` for direct LAN access. |
+| `WINTERHILL_PORT` | `web_server.py` | `8080` | Port the dashboard listens on. |
+
+Each multiplex's capture time adds to the sweep, on top of tuning and probing, so a sweep of all 7 multiplexes must still finish within the 10-minute interval.

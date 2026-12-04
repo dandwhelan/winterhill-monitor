@@ -28,6 +28,39 @@ LOCK_PATH = os.path.join(BASE_DIR, ".scan.lock")
 
 TS_PACKET = 188
 
+DEFAULT_CAPTURE_SECONDS = 8.5
+MIN_CAPTURE_SECONDS = 1.0
+# The whole capture is read into memory (~5 MB/s for a 40 Mbit/s multiplex), and
+# 7 multiplexes must fit in the 10-minute sweep interval.
+MAX_CAPTURE_SECONDS = 60.0
+
+
+def capture_seconds_from_env():
+    """How long to record each multiplex, from WINTERHILL_CAPTURE_SECONDS.
+
+    The default of 8.5 s catches the NIT, TDT/TOT and EIT now/next carousels, some of
+    which repeat only every few seconds. Raise it to catch tables sent less often. Bad
+    values fall back to the default, and the range is clamped so a typo can't exhaust
+    memory or overrun the sweep interval.
+    """
+    raw = os.environ.get("WINTERHILL_CAPTURE_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_CAPTURE_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        print(f"Ignoring WINTERHILL_CAPTURE_SECONDS={raw!r}: not a number; using {DEFAULT_CAPTURE_SECONDS}s")
+        return DEFAULT_CAPTURE_SECONDS
+    if value != value:  # NaN
+        return DEFAULT_CAPTURE_SECONDS
+    clamped = min(max(value, MIN_CAPTURE_SECONDS), MAX_CAPTURE_SECONDS)
+    if clamped != value:
+        print(f"WINTERHILL_CAPTURE_SECONDS={raw} is outside {MIN_CAPTURE_SECONDS}-{MAX_CAPTURE_SECONDS}s; using {clamped}s")
+    return clamped
+
+
+CAPTURE_SECONDS = capture_seconds_from_env()
+
 # Upper bounds on what one off-air capture may contribute to the JSON output.
 # A real Winter Hill multiplex is far below all of these; they stop a hostile
 # or corrupt stream from inflating psi_si.json, memory use and the dashboard.
@@ -613,9 +646,10 @@ def parse_ts_tables(services, global_lcn_cache):
         fd, ts_tmp = tempfile.mkstemp(prefix="winterhill-", suffix=".ts")
         t_start = time.monotonic()
         with os.fdopen(fd, "wb") as out_f:
-            # 8.5s capture catches full NIT Actual carousel, TDT & TOT, and clean GOPs for ffprobe
+            # The default 8.5s capture catches the full NIT Actual carousel, TDT & TOT, and
+            # clean GOPs for ffprobe; WINTERHILL_CAPTURE_SECONDS changes it.
             subprocess.run(
-                ["timeout", "8.5", "cat", "/dev/dvb/adapter0/dvr0"],
+                ["timeout", f"{CAPTURE_SECONDS:g}", "cat", "/dev/dvb/adapter0/dvr0"],
                 stdout=out_f,
                 stderr=subprocess.DEVNULL
             )
