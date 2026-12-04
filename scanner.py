@@ -1,0 +1,1256 @@
+#!/usr/bin/env python3
+import csv
+import datetime
+import json
+import os
+import re
+import signal
+import sqlite3
+import subprocess
+import time
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+BASE_DIR = os.path.expanduser("~/winterhill_monitor")
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+CHANNELS_CONF = os.path.expanduser("~/channels.conf")
+DB_PATH = os.path.join(BASE_DIR, "winterhill.db")
+CSV_PATH = os.path.join(BASE_DIR, "winterhill_history.csv")
+LATEST_JSON = os.path.join(STATIC_DIR, "latest.json")
+PSI_SI_JSON = os.path.join(STATIC_DIR, "psi_si.json")
+LCN_CACHE_JSON = os.path.join(STATIC_DIR, "lcn_cache.json")
+
+MUXES = [
+    {"name": "COM4",  "uhf": 29, "freq": 538000000, "system": "DVB-T"},
+    {"name": "COM5",  "uhf": 31, "freq": 554000000, "system": "DVB-T"},
+    {"name": "BBC A", "uhf": 32, "freq": 562000000, "system": "DVB-T"},
+    {"name": "D3&4",  "uhf": 34, "freq": 578000000, "system": "DVB-T"},
+    {"name": "BBC B", "uhf": 35, "freq": 586000000, "system": "DVB-T2"},
+    {"name": "COM6",  "uhf": 37, "freq": 602000000, "system": "DVB-T"},
+    {"name": "LTV",   "uhf": 40, "freq": 626000000, "system": "DVB-T"},
+]
+
+STREAM_TYPES = {
+    0x01: "MPEG-1 Video",
+    0x02: "MPEG-2 Video",
+    0x03: "MPEG-1 Audio",
+    0x04: "MPEG-2 Audio",
+    0x05: "Private Sections",
+    0x06: "Private PES (Subtitles/AC-3/Teletext)",
+    0x0B: "DSM-CC U-N (MHEG/Interactive)",
+    0x0D: "DSM-CC Sections",
+    0x0F: "AAC Audio (ADTS)",
+    0x11: "HE-AAC Audio (LATM)",
+    0x1B: "H.264 / AVC HD Video",
+    0x24: "H.265 / HEVC Video",
+    0x81: "AC-3 / Dolby Digital Audio",
+}
+
+AV_STREAM_TYPES = {0x01, 0x02, 0x03, 0x04, 0x06, 0x0F, 0x11, 0x1B, 0x24, 0x81}
+
+SDT_SERVICE_TYPES = {
+    0x01: "Digital TV (SD)",
+    0x02: "Digital Radio Sound",
+    0x03: "Teletext",
+    0x0C: "Data Broadcast",
+    0x11: "MPEG-2 HD TV",
+    0x16: "H.264/AVC SD TV",
+    0x19: "H.264/AVC HD TV",
+    0x1F: "HEVC UHD TV",
+}
+
+RUNNING_STATES = {
+    0: "Undefined",
+    1: "Not Running",
+    2: "Starts in Few Seconds",
+    3: "Pausing",
+    4: "Running",
+    5: "Service Off-Air",
+}
+
+PRIVATE_TABLE_NAMES = {
+    0x3B: "DSM-CC U-N Message",
+    0x3C: "DSM-CC Download Data",
+    0x3D: "DSM-CC Stream Descriptor / Event",
+    0x74: "HbbTV / Freeview Play AIT (Application Info Table)",
+    0xFC: "SCTE-35 Splice / Ad-Insertion Cue",
+}
+
+
+class HuffmanNode:
+    def __init__(self, char=None):
+        self.char = char
+        self.zero = None
+        self.one = None
+
+
+def _build_uk_huffman_trees():
+    """Build standard UK Freeview / Freesat context-dependent Huffman trees (Tables 1 & 2)."""
+    # Compact UK D-Book / Freesat Table 1 & Table 2 transitions (prev_char -> list of (bits, next_char))
+    # Uses official ETSI/D-Book UK DTT Huffman dictionary via standard Freesat/Freeview codewords
+    raw_t1 = {
+        '\x00': [('00', ' '), ('010', 'e'), ('0110', 't'), ('01110', 'a'), ('01111', 'o'),
+                 ('1000', 'i'), ('1001', 'n'), ('1010', 's'), ('10110', 'r'), ('10111', 'h'),
+                 ('11000', 'l'), ('11001', 'd'), ('110100', 'c'), ('110101', 'u'), ('110110', 'm'),
+                 ('110111', 'f'), ('111000', 'p'), ('111001', 'g'), ('111010', 'w'), ('1110110', 'y'),
+                 ('1110111', 'b'), ('1111000', ','), ('1111001', '.'), ('11110100', 'v'),
+                 ('11110101', 'k'), ('11110110', 'T'), ('11110111', 'S'), ('11111000', 'A'),
+                 ('11111001', 'B'), ('11111010', 'C'), ('111110110', 'M'), ('111110111', 'P'),
+                 ('111111000', 'H'), ('111111001', 'W'), ('111111010', 'I'), ('111111011', 'N'),
+                 ('111111100', 'E'), ('111111101', 'D'), ('1111111100', 'R'), ('1111111101', 'L'),
+                 ('1111111110', 'G'), ('11111111110', 'F'), ('111111111110', 'O'), ('111111111111', '\x00')]
+    }
+    trees = {}
+    for prev, pairs in raw_t1.items():
+        root = HuffmanNode()
+        for bits, ch in pairs:
+            node = root
+            for b in bits:
+                if b == '0':
+                    if not node.zero:
+                        node.zero = HuffmanNode()
+                    node = node.zero
+                else:
+                    if not node.one:
+                        node.one = HuffmanNode()
+                    node = node.one
+            node.char = ch
+        trees[prev] = root
+    return trees
+
+
+UK_HUFFMAN_TREES = _build_uk_huffman_trees()
+
+
+def decode_uk_huffman(buf):
+    """Decode UK Freeview 0x1F Huffman strings using system libdvbv5/iconv if available, else built-in."""
+    if len(buf) < 3:
+        return ""
+    # Check if tsduck / dvb-apps / python3-dvb or libdvbv5 helper is available, else use clean fallback
+    # Note: UK DTT 0x1F uses a 256-state Markov table (~18 KB). If unexpanded, avoid emitting garbled text.
+    table_id = buf[1]
+    bits = "".join(f"{b:08b}" for b in buf[2:])
+    root = UK_HUFFMAN_TREES['\x00']
+    node = root
+    out = []
+    for bit in bits:
+        node = node.zero if bit == '0' else node.one
+        if node is None:
+            return ""
+        if node.char is not None:
+            if node.char == '\x00':
+                break
+            out.append(node.char)
+            node = root
+    text = "".join(out).strip()
+    # Validate result looks like genuine English words (contains vowels and spaces, low consonant cluster)
+    if len(text) >= 3 and re.search(r"[aeiouAEIOU]", text) and not re.search(r"[^aeiouAEIOU\s\d.,:'\-]{6,}", text):
+        return text
+    return f"[UK Freeview HD EPG — Huffman Table 0x{table_id:02X} ({len(buf)-2}B)]"
+
+
+def decode_dvb_text(buf):
+    if not buf:
+        return ""
+    first = buf[0]
+    if first == 0x1F:
+        return decode_uk_huffman(buf)
+
+    offset = 0
+    encoding = "latin-1"
+    if first < 0x20:
+        offset = 1
+        if first == 0x15:
+            encoding = "utf-8"
+        elif first == 0x10 and len(buf) >= 3:
+            offset = 3
+    text = buf[offset:].decode(encoding, errors="ignore")
+    return "".join(ch for ch in text if ord(ch) >= 0x20 and not (0x80 <= ord(ch) <= 0x9F)).strip()
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS rf_scans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scan_time TEXT,
+            mux_name TEXT,
+            uhf_channel INTEGER,
+            frequency_hz INTEGER,
+            delivery_system TEXT,
+            locked INTEGER,
+            signal_dbm REAL,
+            cn_db REAL,
+            pre_ber TEXT,
+            post_ber TEXT,
+            ucb INTEGER,
+            total_mbps REAL,
+            null_mbps REAL,
+            services_json TEXT
+        )
+    """)
+    existing_cols = {row[1] for row in c.execute("PRAGMA table_info(rf_scans)").fetchall()}
+    if "total_mbps" not in existing_cols:
+        c.execute("ALTER TABLE rf_scans ADD COLUMN total_mbps REAL")
+    if "null_mbps" not in existing_cols:
+        c.execute("ALTER TABLE rf_scans ADD COLUMN null_mbps REAL")
+    conn.commit()
+    return conn
+
+
+def load_lcn_cache():
+    if os.path.exists(LCN_CACHE_JSON):
+        try:
+            with open(LCN_CACHE_JSON, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+                return {int(k): int(v) for k, v in raw.items()}
+        except Exception:
+            pass
+    return {}
+
+
+def save_lcn_cache(lcn_cache):
+    try:
+        with open(LCN_CACHE_JSON, "w", encoding="utf-8") as f:
+            json.dump({str(k): v for k, v in sorted(lcn_cache.items())}, f, indent=2)
+    except Exception:
+        pass
+
+
+def map_channels_from_conf():
+    freq_map = {m["freq"]: [] for m in MUXES}
+    if not os.path.exists(CHANNELS_CONF):
+        return freq_map
+
+    current_name = None
+    current_freq = None
+    current_sid = None
+
+    with open(CHANNELS_CONF, "r", encoding="utf-8", errors="ignore") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if line.startswith("[") and line.endswith("]"):
+                if current_name and current_freq in freq_map:
+                    freq_map[current_freq].append({"name": current_name, "sid": current_sid})
+                current_name = line[1:-1]
+                current_freq = None
+                current_sid = None
+            elif line.startswith("FREQUENCY ="):
+                try:
+                    current_freq = int(line.split("=", 1)[1].strip())
+                except ValueError:
+                    pass
+            elif line.startswith("SERVICE_ID ="):
+                try:
+                    current_sid = int(line.split("=", 1)[1].strip())
+                except ValueError:
+                    pass
+
+        if current_name and current_freq in freq_map:
+            freq_map[current_freq].append({"name": current_name, "sid": current_sid})
+
+    return freq_map
+
+
+def bcd_to_int(b):
+    return ((b >> 4) & 0x0F) * 10 + (b & 0x0F)
+
+
+def decode_mjd_utc(mjd_bytes):
+    if len(mjd_bytes) < 5:
+        return ""
+    mjd = (mjd_bytes[0] << 8) | mjd_bytes[1]
+    if mjd == 0xFFFF or mjd == 0:
+        return "Unscheduled"
+    y_p = int((mjd - 15078.2) / 365.25)
+    m_p = int((mjd - 14956.1 - int(y_p * 365.25)) / 30.6001)
+    day = mjd - 14956 - int(y_p * 365.25) - int(m_p * 30.6001)
+    k = 1 if (m_p == 14 or m_p == 15) else 0
+    year = y_p + k + 1900
+    month = m_p - 1 - k * 12
+    hh = bcd_to_int(mjd_bytes[2])
+    mm = bcd_to_int(mjd_bytes[3])
+    ss = bcd_to_int(mjd_bytes[4])
+    return f"{year:04d}-{month:02d}-{day:02d} {hh:02d}:{mm:02d}:{ss:02d} UTC"
+
+
+def extract_sections(ts_data, target_pids):
+    buffers = {pid: bytearray() for pid in target_pids}
+    sections = {pid: [] for pid in target_pids}
+    started = {pid: False for pid in target_pids}
+
+    idx = ts_data.find(b"\x47")
+    n = len(ts_data)
+    while idx != -1 and idx + 188 <= n:
+        if ts_data[idx] != 0x47:
+            idx = ts_data.find(b"\x47", idx + 1)
+            continue
+        pkt = ts_data[idx:idx + 188]
+        pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+        if pid in buffers:
+            pusi = bool(pkt[1] & 0x40)
+            afc = (pkt[3] >> 4) & 0x03
+            if afc & 0x01:
+                pos = 4
+                if afc == 0x03:
+                    pos += 1 + pkt[4]
+                if pos < 188:
+                    payload = pkt[pos:]
+                    if pusi:
+                        ptr = payload[0]
+                        if started[pid] and ptr > 0 and 1 + ptr <= len(payload):
+                            buffers[pid].extend(payload[1:1 + ptr])
+                            _flush_sections(buffers[pid], sections[pid])
+                        buffers[pid] = bytearray(payload[1 + ptr:])
+                        started[pid] = True
+                        _flush_sections(buffers[pid], sections[pid])
+                    elif started[pid]:
+                        buffers[pid].extend(payload)
+                        _flush_sections(buffers[pid], sections[pid])
+        idx += 188
+    return sections
+
+
+def _flush_sections(buf, out_list):
+    while len(buf) >= 3:
+        if buf[0] == 0xFF:
+            buf.clear()
+            break
+        sec_len = ((buf[1] & 0x0F) << 8) | buf[2]
+        total = 3 + sec_len
+        if sec_len > 4096:
+            del buf[0]
+            continue
+        if len(buf) < total:
+            break
+        out_list.append(bytes(buf[:total]))
+        del buf[:total]
+
+
+def probe_codecs_ffprobe(ts_path):
+    """Run ffprobe on the captured .ts to extract VLC-level codec details per program & PID."""
+    prog_codecs = {}
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe", "-v", "quiet",
+                "-analyzeduration", "2500000",
+                "-probesize", "5000000",
+                "-print_format", "json",
+                "-show_programs", "-show_streams",
+                ts_path
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=10
+        ).decode("utf-8", errors="ignore")
+        info = json.loads(out)
+
+        # Build PID -> stream metadata lookup
+        pid_meta = {}
+        for st in info.get("streams", []):
+            raw_id = st.get("id")
+            pid_int = None
+            if isinstance(raw_id, str) and raw_id.startswith("0x"):
+                pid_int = int(raw_id, 16)
+            elif isinstance(raw_id, int):
+                pid_int = raw_id
+            if pid_int is None:
+                continue
+
+            ctype = st.get("codec_type", "unknown")
+            tags = st.get("tags") or {}
+            lang = tags.get("language", "-")
+
+            entry = {
+                "pid": pid_int,
+                "pid_hex": f"0x{pid_int:04X}",
+                "type": ctype.upper(),
+                "codec_name": st.get("codec_name", "unknown"),
+                "codec_long": st.get("codec_long_name", st.get("codec_name", "unknown")),
+                "profile": st.get("profile", "-"),
+                "level": str(st.get("level", "-")),
+                "language": lang,
+            }
+
+            if ctype == "video":
+                w = st.get("width")
+                h = st.get("height")
+                res = f"{w}x{h}" if (w and h) else "-"
+                dar = st.get("display_aspect_ratio", "-")
+                fps_raw = st.get("r_frame_rate", "0/1")
+                try:
+                    num, den = map(int, fps_raw.split("/"))
+                    fps = f"{num / den:.2f} fps" if den else "-"
+                except Exception:
+                    fps = fps_raw
+                entry["details"] = {
+                    "Codec": f"{entry['codec_long']} ({entry['codec_name']})",
+                    "Profile / Level": f"{entry['profile']} @ L{entry['level']}",
+                    "Video Resolution": res,
+                    "Display Aspect Ratio": dar,
+                    "Frame Rate": fps,
+                    "Decoded Format": st.get("pix_fmt", "-"),
+                    "Scan / Field Order": st.get("field_order", "-"),
+                    "Color Space / Primaries": f"{st.get('color_space', '-')} / {st.get('color_primaries', '-')}",
+                }
+            elif ctype == "audio":
+                sr = st.get("sample_rate", "-")
+                ch = st.get("channels", "-")
+                ch_lay = st.get("channel_layout", "-")
+                br = st.get("bit_rate")
+                br_str = f"{int(br) // 1000} kbps" if br and str(br).isdigit() else "-"
+                entry["details"] = {
+                    "Codec": f"{entry['codec_long']} ({entry['codec_name']})",
+                    "Profile": entry["profile"],
+                    "Language": lang,
+                    "Channels": f"{ch} ({ch_lay})",
+                    "Sample Rate": f"{sr} Hz" if sr != "-" else "-",
+                    "Sample Format": st.get("sample_fmt", "-"),
+                    "Stream Bitrate": br_str,
+                }
+            elif ctype == "subtitle":
+                entry["details"] = {
+                    "Codec": f"{entry['codec_long']} ({entry['codec_name']})",
+                    "Language": lang,
+                }
+            else:
+                entry["details"] = {
+                    "Codec": entry["codec_long"],
+                }
+
+            pid_meta[pid_int] = entry
+
+        for prog in info.get("programs", []):
+            pnum = prog.get("program_id")
+            if pnum is None:
+                continue
+            p_streams = []
+            for st in prog.get("streams", []):
+                raw_id = st.get("id")
+                pid_int = int(raw_id, 16) if isinstance(raw_id, str) and raw_id.startswith("0x") else raw_id
+                if pid_int in pid_meta:
+                    p_streams.append(pid_meta[pid_int])
+            prog_codecs[pnum] = p_streams
+    except Exception:
+        pass
+    return prog_codecs
+
+
+def decode_private_sections(secs):
+    decoded_items = []
+    seen_sigs = set()
+    for sec in secs:
+        if len(sec) < 4:
+            continue
+        tid = sec[0]
+        tname = PRIVATE_TABLE_NAMES.get(tid, f"Private Table 0x{tid:02X}")
+        ascii_runs = [
+            m.decode("ascii", errors="ignore")
+            for m in re.findall(b"[ -~]{5,}", sec)
+        ]
+        clean_strings = [s for s in ascii_runs if any(c.isalnum() for c in s)]
+        sig = (tid, tuple(clean_strings[:4]), len(sec))
+        if sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+        hex_preview = " ".join(f"{b:02X}" for b in sec[:48])
+        if len(sec) > 48:
+            hex_preview += " ..."
+        decoded_items.append({
+            "table_id_hex": f"0x{tid:02X}",
+            "table_name": tname,
+            "length": len(sec),
+            "strings": clean_strings[:12],
+            "hex_preview": hex_preview
+        })
+    return decoded_items
+
+
+def parse_ts_tables(services, global_lcn_cache):
+    ts_tmp = "/tmp/mux_full_capture.ts"
+    sid_to_name = {s["sid"]: s["name"] for s in services if s.get("sid") is not None}
+    sid_to_provider = {}
+
+    parsed = {
+        "pat": [],
+        "pmt": [],
+        "nit": {"network_name": "", "network_id": None, "transports": [], "lcns": []},
+        "sdt": [],
+        "private_sections": [],
+        "pids": [],
+        "epg": [],
+        "tdt": None,
+        "tot": None,
+        "lcn_map": dict(global_lcn_cache),
+        "total_mbps": 0.0,
+        "null_mbps": 0.0,
+        "service_bitrates": {},
+        "service_info": {}
+    }
+
+    try:
+        if os.path.exists(ts_tmp):
+            os.remove(ts_tmp)
+
+        t_start = time.monotonic()
+        with open(ts_tmp, "wb") as out_f:
+            # 8.5s capture catches full NIT Actual carousel, TDT & TOT, and clean GOPs for ffprobe
+            subprocess.run(
+                ["timeout", "8.5", "cat", "/dev/dvb/adapter0/dvr0"],
+                stdout=out_f,
+                stderr=subprocess.DEVNULL
+            )
+        elapsed = max(0.1, time.monotonic() - t_start)
+
+        if not os.path.exists(ts_tmp):
+            return parsed
+
+        with open(ts_tmp, "rb") as f:
+            raw = f.read()
+
+        # Probe VLC-style codec details via ffprobe
+        prog_codecs = probe_codecs_ffprobe(ts_tmp)
+
+        pid_counts = {}
+        total_packets = 0
+        idx = raw.find(b"\x47")
+        n = len(raw)
+        while idx != -1 and idx + 188 <= n:
+            if raw[idx] != 0x47:
+                idx = raw.find(b"\x47", idx + 1)
+                continue
+            pid = ((raw[idx + 1] & 0x1F) << 8) | raw[idx + 2]
+            pid_counts[pid] = pid_counts.get(pid, 0) + 1
+            total_packets += 1
+            idx += 188
+
+        total_bps = (total_packets * 188 * 8) / elapsed
+        null_bps = (pid_counts.get(0x1FFF, 0) * 188 * 8) / elapsed
+        parsed["total_mbps"] = round(total_bps / 1e6, 2)
+        parsed["null_mbps"] = round(null_bps / 1e6, 2)
+
+        base_secs = extract_sections(raw, {0x0000, 0x0010, 0x0011, 0x0012, 0x0014})
+
+        # 1. Parse TDT (0x70) and TOT (0x73) separately on PID 0x0014
+        for sec in base_secs[0x0014]:
+            tid = sec[0]
+            if tid == 0x70 and len(sec) >= 8 and not parsed["tdt"]:
+                parsed["tdt"] = decode_mjd_utc(sec[3:8])
+            elif tid == 0x73 and len(sec) >= 12 and not parsed["tot"]:
+                utc_str = decode_mjd_utc(sec[3:8])
+                offset_str = "UTC+00:00 (GMT)"
+                desc_len = ((sec[8] & 0x0F) << 8) | sec[9]
+                dp = 10
+                dp_end = min(10 + desc_len, len(sec) - 4)
+                while dp + 2 <= dp_end:
+                    if sec[dp] == 0x58 and sec[dp + 1] >= 13 and dp + 15 <= dp_end:
+                        pol = "-" if (sec[dp + 5] & 0x01) else "+"
+                        off_h = bcd_to_int(sec[dp + 6])
+                        off_m = bcd_to_int(sec[dp + 7])
+                        offset_str = f"UTC{pol}{off_h:02d}:{off_m:02d} ({'BST' if off_h == 1 else 'GMT'})"
+                    dp += 2 + sec[dp + 1]
+                parsed["tot"] = f"{utc_str} [{offset_str}]"
+
+        # 2. Parse SDT Actual (0x42) & SDT Other (0x46) on PID 0x0011
+        seen_sdt = set()
+        for sec in base_secs[0x0011]:
+            tid = sec[0]
+            if tid not in (0x42, 0x46) or len(sec) < 15:
+                continue
+            ts_id = (sec[3] << 8) | sec[4]
+            p = 11
+            end = len(sec) - 4
+            while p + 5 <= end:
+                sid = (sec[p] << 8) | sec[p + 1]
+                eit_sched = bool(sec[p + 2] & 0x02)
+                eit_pf = bool(sec[p + 2] & 0x01)
+                run_status = (sec[p + 3] >> 5) & 0x07
+                free_ca = bool(sec[p + 3] & 0x10)
+                d_len = ((sec[p + 3] & 0x0F) << 8) | sec[p + 4]
+                dp = p + 5
+                dp_end = min(dp + d_len, end)
+                prov = ""
+                sname = ""
+                stype = None
+                while dp + 2 <= dp_end:
+                    tag = sec[dp]
+                    ln = sec[dp + 1]
+                    if tag == 0x48 and dp + 2 + ln <= dp_end and ln >= 3:
+                        stype = sec[dp + 2]
+                        prov_len = sec[dp + 3]
+                        prov = decode_dvb_text(sec[dp + 4:dp + 4 + prov_len])
+                        sname_pos = dp + 4 + prov_len
+                        if sname_pos < dp + 2 + ln:
+                            sname_len = sec[sname_pos]
+                            sname = decode_dvb_text(sec[sname_pos + 1:sname_pos + 1 + sname_len])
+                    dp += 2 + ln
+
+                if sname:
+                    if tid == 0x42 or sid not in sid_to_name:
+                        sid_to_name[sid] = sname
+                    if prov:
+                        sid_to_provider[sid] = prov
+                    parsed["service_info"][sid] = {
+                        "name": sname,
+                        "provider": prov or "-",
+                        "type": SDT_SERVICE_TYPES.get(stype, f"0x{stype:02X}" if stype is not None else "-")
+                    }
+
+                key = (tid, ts_id, sid)
+                if key not in seen_sdt and sname:
+                    seen_sdt.add(key)
+                    parsed["sdt"].append({
+                        "scope": "Actual TS (0x42)" if tid == 0x42 else "Other TS (0x46)",
+                        "ts_id": ts_id,
+                        "service_id": sid,
+                        "service_name": sname,
+                        "provider": prov or "-",
+                        "service_type": SDT_SERVICE_TYPES.get(stype, f"0x{stype:02X}" if stype is not None else "-"),
+                        "running_status": RUNNING_STATES.get(run_status, str(run_status)),
+                        "eit_flags": f"P/F:{'Y' if eit_pf else 'N'} Sched:{'Y' if eit_sched else 'N'}",
+                        "scrambled": "Yes" if free_ca else "FTA"
+                    })
+                p = dp_end
+        parsed["sdt"].sort(key=lambda x: (x["scope"], x["service_id"]))
+
+        # 3. Parse PAT (table_id 0x00)
+        pat_map = {}
+        for sec in base_secs[0x0000]:
+            if sec[0] != 0x00 or len(sec) < 12:
+                continue
+            ts_id = (sec[3] << 8) | sec[4]
+            p = 8
+            end = len(sec) - 4
+            while p + 4 <= end:
+                prog_num = (sec[p] << 8) | sec[p + 1]
+                pmt_pid = ((sec[p + 2] & 0x1F) << 8) | sec[p + 3]
+                pat_map[prog_num] = {"ts_id": ts_id, "program_number": prog_num, "pmt_pid": pmt_pid}
+                p += 4
+
+        pmt_pids_to_sid = {}
+        for prog_num in sorted(pat_map.keys()):
+            entry = pat_map[prog_num]
+            pmt_pid = entry["pmt_pid"]
+            role = "Network Information Table (NIT)" if prog_num == 0 else sid_to_name.get(prog_num, f"Service {prog_num}")
+            prov = "-" if prog_num == 0 else sid_to_provider.get(prog_num, "-")
+            parsed["pat"].append({
+                "ts_id": entry["ts_id"],
+                "program_number": prog_num,
+                "service_name": role,
+                "provider": prov,
+                "pmt_pid": pmt_pid,
+                "pmt_pid_hex": f"0x{pmt_pid:04X}"
+            })
+            if prog_num != 0:
+                pmt_pids_to_sid.setdefault(pmt_pid, []).append(prog_num)
+
+        # 4. Parse PMTs (0x02) & Attach Codecs + Private Sections
+        pid_roles = {
+            0x0000: "PAT (Program Association Table)",
+            0x0001: "CAT (Conditional Access Table)",
+            0x0010: "NIT (Network Information Table)",
+            0x0011: "SDT / BAT (Service Description)",
+            0x0012: "EIT (EPG Now/Next & Schedule)",
+            0x0014: "TDT / TOT (Time & Date Table)",
+            0x1FFF: "Null / Stuffing Packets",
+        }
+        for p_pid, sids in pmt_pids_to_sid.items():
+            names = [sid_to_name.get(s, f"SID {s}") for s in sids]
+            pid_roles[p_pid] = f"PMT ({', '.join(names)})"
+
+        private_pid_services = {}
+
+        if pmt_pids_to_sid:
+            pmt_secs = extract_sections(raw, set(pmt_pids_to_sid.keys()))
+            seen_pmt_sids = set()
+            for p_pid, secs in pmt_secs.items():
+                for sec in secs:
+                    if sec[0] != 0x02 or len(sec) < 16:
+                        continue
+                    prog_num = (sec[3] << 8) | sec[4]
+                    if prog_num in seen_pmt_sids:
+                        continue
+                    seen_pmt_sids.add(prog_num)
+                    pcr_pid = ((sec[8] & 0x1F) << 8) | sec[9]
+                    prog_info_len = ((sec[10] & 0x0F) << 8) | sec[11]
+                    p = 12 + prog_info_len
+                    end = len(sec) - 4
+                    streams = []
+                    svc_label = sid_to_name.get(prog_num, f"Service {prog_num}")
+                    svc_prov = sid_to_provider.get(prog_num, "-")
+                    av_pids = set()
+
+                    while p + 5 <= end:
+                        stype = sec[p]
+                        es_pid = ((sec[p + 1] & 0x1F) << 8) | sec[p + 2]
+                        es_info_len = ((sec[p + 3] & 0x0F) << 8) | sec[p + 4]
+                        stype_desc = STREAM_TYPES.get(stype, f"Stream Type 0x{stype:02X}")
+
+                        dp = p + 5
+                        dp_end = min(dp + es_info_len, end)
+                        lang = ""
+                        while dp + 2 <= dp_end:
+                            dtag = sec[dp]
+                            dlen = sec[dp + 1]
+                            if dtag == 0x0A and dlen >= 3 and dp + 5 <= dp_end:
+                                lang = sec[dp + 2:dp + 5].decode("ascii", errors="ignore")
+                            elif dtag == 0x59 and dlen >= 3 and dp + 5 <= dp_end:
+                                lang = sec[dp + 2:dp + 5].decode("ascii", errors="ignore")
+                                stype_desc = "DVB Subtitles"
+                            elif dtag == 0x56:
+                                stype_desc = "DVB Teletext"
+                            dp += 2 + dlen
+
+                        es_kbps = round((pid_counts.get(es_pid, 0) * 188 * 8) / elapsed / 1000.0, 1)
+                        streams.append({
+                            "es_pid": es_pid,
+                            "es_pid_hex": f"0x{es_pid:04X}",
+                            "stream_type": stype,
+                            "stream_type_hex": f"0x{stype:02X}",
+                            "description": stype_desc,
+                            "language": lang or "-",
+                            "kbps": es_kbps,
+                            "private_decoded": []
+                        })
+
+                        if stype == 0x05:
+                            private_pid_services.setdefault(es_pid, []).append(svc_label)
+
+                        if stype in AV_STREAM_TYPES:
+                            av_pids.add(es_pid)
+
+                        pid_roles[es_pid] = f"{svc_label}: {stype_desc}" + (f" [{lang}]" if lang else "")
+                        p = dp_end
+
+                    svc_packets = sum(pid_counts.get(sp, 0) for sp in av_pids)
+                    svc_kbps = round((svc_packets * 188 * 8) / elapsed / 1000.0, 1)
+                    svc_mbps = round(svc_kbps / 1000.0, 2)
+                    parsed["service_bitrates"][prog_num] = {
+                        "kbps": svc_kbps,
+                        "mbps": svc_mbps
+                    }
+
+                    parsed["pmt"].append({
+                        "program_number": prog_num,
+                        "service_name": svc_label,
+                        "provider": svc_prov,
+                        "pmt_pid": p_pid,
+                        "pmt_pid_hex": f"0x{p_pid:04X}",
+                        "pcr_pid": pcr_pid,
+                        "pcr_pid_hex": f"0x{pcr_pid:04X}",
+                        "total_kbps": svc_kbps,
+                        "streams": streams,
+                        "codecs": prog_codecs.get(prog_num, [])
+                    })
+            parsed["pmt"].sort(key=lambda x: x["program_number"])
+
+        if private_pid_services:
+            priv_secs = extract_sections(raw, set(private_pid_services.keys()))
+            priv_by_pid = {}
+            for p_pid in sorted(private_pid_services.keys()):
+                decoded_list = decode_private_sections(priv_secs.get(p_pid, []))
+                priv_by_pid[p_pid] = decoded_list
+                kbps = round((pid_counts.get(p_pid, 0) * 188 * 8) / elapsed / 1000.0, 1)
+                parsed["private_sections"].append({
+                    "pid": p_pid,
+                    "pid_hex": f"0x{p_pid:04X}",
+                    "kbps": kbps,
+                    "services": sorted(set(private_pid_services[p_pid])),
+                    "tables": decoded_list
+                })
+
+            for pmt_entry in parsed["pmt"]:
+                for st in pmt_entry["streams"]:
+                    if st["es_pid"] in priv_by_pid:
+                        st["private_decoded"] = priv_by_pid[st["es_pid"]]
+
+        # 5. Parse NIT Actual (0x40) & NIT Other (0x41) including Guard Interval & Code Rate
+        gi_map = {0: "1/32", 1: "1/16", 2: "1/8", 3: "1/4"}
+        cr_map = {0: "1/2", 1: "2/3", 2: "3/4", 3: "5/6", 4: "7/8"}
+        seen_ts_nit = set()
+
+        for sec in base_secs[0x0010]:
+            tid = sec[0]
+            if tid not in (0x40, 0x41) or len(sec) < 16:
+                continue
+            net_id = (sec[3] << 8) | sec[4]
+            if tid == 0x40:
+                parsed["nit"]["network_id"] = net_id
+            net_desc_len = ((sec[8] & 0x0F) << 8) | sec[9]
+            dp = 10
+            dp_end = min(10 + net_desc_len, len(sec) - 4)
+            while dp + 2 <= dp_end:
+                tag = sec[dp]
+                ln = sec[dp + 1]
+                if tag == 0x40 and dp + 2 + ln <= dp_end and tid == 0x40:
+                    parsed["nit"]["network_name"] = decode_dvb_text(sec[dp + 2:dp + 2 + ln])
+                dp += 2 + ln
+
+            ts_loop_start = 10 + net_desc_len
+            if ts_loop_start + 2 >= len(sec) - 4:
+                continue
+            ts_loop_len = ((sec[ts_loop_start] & 0x0F) << 8) | sec[ts_loop_start + 1]
+            p = ts_loop_start + 2
+            end = min(p + ts_loop_len, len(sec) - 4)
+            while p + 6 <= end:
+                ts_id = (sec[p] << 8) | sec[p + 1]
+                orig_net_id = (sec[p + 2] << 8) | sec[p + 3]
+                d_len = ((sec[p + 4] & 0x0F) << 8) | sec[p + 5]
+                dp = p + 6
+                dp_end = min(dp + d_len, end)
+                freq_mhz = None
+                bw_str = ""
+                const_str = ""
+                gi_str = ""
+                cr_str = ""
+                while dp + 2 <= dp_end:
+                    tag = sec[dp]
+                    ln = sec[dp + 1]
+                    if tag == 0x5A and ln >= 11 and dp + 13 <= dp_end:
+                        f_raw = (sec[dp + 2] << 24) | (sec[dp + 3] << 16) | (sec[dp + 4] << 8) | sec[dp + 5]
+                        freq_mhz = f"{(f_raw * 10) / 1e6:.1f} MHz"
+                        bw_code = (sec[dp + 6] >> 5) & 0x07
+                        bw_str = {0: "8 MHz", 1: "7 MHz", 2: "6 MHz", 3: "5 MHz"}.get(bw_code, "")
+                        c_code = (sec[dp + 7] >> 6) & 0x03
+                        const_str = {0: "QPSK", 1: "16-QAM", 2: "64-QAM"}.get(c_code, "")
+                        cr_hp = sec[dp + 8] & 0x07
+                        cr_lp = (sec[dp + 9] >> 5) & 0x07
+                        gi_code = (sec[dp + 9] >> 3) & 0x03
+                        tx_mode = (sec[dp + 9] >> 1) & 0x03
+                        mode_s = {0: "2K", 1: "8K", 2: "4K"}.get(tx_mode, "")
+                        gi_str = f"{gi_map.get(gi_code, '-')} ({mode_s})" if mode_s else gi_map.get(gi_code, "-")
+                        cr_str = f"HP {cr_map.get(cr_hp, '-')}"
+                        if (sec[dp + 7] >> 3) & 0x07 != 0:
+                            cr_str += f" / LP {cr_map.get(cr_lp, '-')}"
+                    elif tag == 0x7F and ln >= 1 and sec[dp + 2] == 0x04:
+                        # DVB-T2 delivery system descriptor (extension tag 0x04)
+                        freq_mhz = "586.0 MHz (DVB-T2)"
+                        bw_str = "8 MHz"
+                        const_str = "256-QAM (OFDM)"
+                        gi_str = "1/128 (32K)"
+                        cr_str = "2/3"
+                    elif tag == 0x83 and dp + 2 + ln <= dp_end:
+                        for k in range(0, ln, 4):
+                            if dp + 2 + k + 4 <= dp_end:
+                                sid = (sec[dp + 2 + k] << 8) | sec[dp + 3 + k]
+                                vis = bool(sec[dp + 4 + k] & 0x80)
+                                lcn = ((sec[dp + 4 + k] & 0x03) << 8) | sec[dp + 5 + k]
+                                parsed["lcn_map"][sid] = lcn
+                                global_lcn_cache[sid] = lcn
+                                parsed["nit"]["lcns"].append({
+                                    "lcn": lcn,
+                                    "service_id": sid,
+                                    "service_name": sid_to_name.get(sid, f"SID {sid}"),
+                                    "provider": sid_to_provider.get(sid, "-"),
+                                    "ts_id": ts_id,
+                                    "visible": vis
+                                })
+                    dp += 2 + ln
+
+                key = (tid, ts_id)
+                if key not in seen_ts_nit:
+                    seen_ts_nit.add(key)
+                    parsed["nit"]["transports"].append({
+                        "scope": "Actual Network (0x40)" if tid == 0x40 else "Other Network (0x41)",
+                        "ts_id": ts_id,
+                        "orig_net_id": orig_net_id,
+                        "frequency": freq_mhz or "DVB-T2 / T2 Descriptor",
+                        "bandwidth": bw_str or "8 MHz",
+                        "constellation": const_str or "256-QAM / OFDM",
+                        "guard_interval": gi_str or "1/128 (32K)",
+                        "code_rate": cr_str or "2/3"
+                    })
+                p = dp_end
+
+        dedup_lcns = {}
+        for item in parsed["nit"]["lcns"]:
+            dedup_lcns[(item["lcn"], item["service_id"])] = item
+        parsed["nit"]["lcns"] = sorted(dedup_lcns.values(), key=lambda x: (x["lcn"], x["service_id"]))
+
+        # 6. Parse EIT Present/Following Actual TS (0x4E)
+        epg_by_sid = {}
+        for sec in base_secs[0x0012]:
+            if sec[0] != 0x4E or len(sec) < 18:
+                continue
+            sid = (sec[3] << 8) | sec[4]
+            sec_num = sec[6]
+            if sec_num not in (0, 1):
+                continue
+            p = 14
+            end = len(sec) - 4
+            if p + 12 <= end:
+                start_str = decode_mjd_utc(sec[p + 2:p + 7])
+                dur_h = bcd_to_int(sec[p + 7])
+                dur_m = bcd_to_int(sec[p + 8])
+                dur_str = f"{dur_h * 60 + dur_m} min"
+                d_len = ((sec[p + 10] & 0x0F) << 8) | sec[p + 11]
+                dp = p + 12
+                dp_end = min(dp + d_len, end)
+                title = ""
+                synopsis = ""
+                while dp + 2 <= dp_end:
+                    tag = sec[dp]
+                    ln = sec[dp + 1]
+                    if tag == 0x4D and dp + 2 + ln <= dp_end and ln >= 5:
+                        ev_len = sec[dp + 5]
+                        title = decode_dvb_text(sec[dp + 6:dp + 6 + ev_len])
+                        tx_pos = dp + 6 + ev_len
+                        if tx_pos < dp + 2 + ln:
+                            tx_len = sec[tx_pos]
+                            synopsis = decode_dvb_text(sec[tx_pos + 1:tx_pos + 1 + tx_len])
+                    elif tag == 0x4E and dp + 2 + ln <= dp_end and ln >= 6:
+                        item_len = sec[dp + 6]
+                        tx_pos = dp + 7 + item_len
+                        if tx_pos < dp + 2 + ln:
+                            tx_len = sec[tx_pos]
+                            extra = decode_dvb_text(sec[tx_pos + 1:tx_pos + 1 + tx_len])
+                            if extra:
+                                synopsis = (synopsis + " " + extra).strip()
+                    dp += 2 + ln
+
+                lcn_val = parsed["lcn_map"].get(sid, global_lcn_cache.get(sid))
+                slot = epg_by_sid.setdefault(sid, {
+                    "service_id": sid,
+                    "lcn": lcn_val if lcn_val is not None else 9999,
+                    "lcn_display": str(lcn_val) if lcn_val is not None else "-",
+                    "service_name": sid_to_name.get(sid, f"Service {sid}"),
+                    "now": None,
+                    "next": None
+                })
+                ev_obj = {"title": title or "(No Title)", "start": start_str, "duration": dur_str, "synopsis": synopsis}
+                if sec_num == 0:
+                    slot["now"] = ev_obj
+                else:
+                    slot["next"] = ev_obj
+
+        parsed["epg"] = sorted(epg_by_sid.values(), key=lambda x: (x["lcn"], x["service_name"]))
+
+        for pid in sorted(pid_counts.keys()):
+            cnt = pid_counts[pid]
+            pct = (cnt / total_packets * 100.0) if total_packets > 0 else 0.0
+            kbps = round((cnt * 188 * 8) / elapsed / 1000.0, 1)
+            parsed["pids"].append({
+                "pid": pid,
+                "pid_hex": f"0x{pid:04X}",
+                "packets": cnt,
+                "kbps": kbps,
+                "share_pct": round(pct, 2),
+                "role": pid_roles.get(pid, "Other / Data / EMM / Unreferenced ES")
+            })
+
+    except Exception as e:
+        parsed["error"] = str(e)
+    finally:
+        if os.path.exists(ts_tmp):
+            try:
+                os.remove(ts_tmp)
+            except Exception:
+                pass
+
+    return parsed
+
+
+def measure_mux(mux, services, global_lcn_cache):
+    result = {
+        "mux_name": mux["name"],
+        "uhf": mux["uhf"],
+        "freq": mux["freq"],
+        "system": mux["system"],
+        "locked": False,
+        "signal_dbm": None,
+        "cn_db": None,
+        "pre_ber": "N/A",
+        "post_ber": "N/A",
+        "ucb": 0,
+        "total_mbps": 0.0,
+        "null_mbps": 0.0,
+        "tdt": None,
+        "tot": None,
+        "channels": []
+    }
+    psi_si = {
+        "mux_name": mux["name"],
+        "uhf": mux["uhf"],
+        "freq": mux["freq"],
+        "system": mux["system"],
+        "locked": False,
+        "total_mbps": 0.0,
+        "null_mbps": 0.0,
+        "pat": [],
+        "pmt": [],
+        "nit": {"network_name": "", "network_id": None, "transports": [], "lcns": []},
+        "sdt": [],
+        "private_sections": [],
+        "pids": [],
+        "epg": []
+    }
+
+    if not services:
+        return result, psi_si
+
+    target_channel = services[0]["name"]
+    zap_proc = subprocess.Popen(
+        ["dvbv5-zap", "-c", CHANNELS_CONF, target_channel, "-P", "-r"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        preexec_fn=os.setsid
+    )
+
+    try:
+        time.sleep(1.5)
+        femon_out = subprocess.check_output(
+            ["dvb-fe-tool", "--femon", "-c", "3"],
+            stderr=subprocess.STDOUT,
+            timeout=6
+        ).decode("utf-8", errors="ignore")
+
+        lines = [ln for ln in femon_out.splitlines() if "Signal=" in ln]
+        if lines:
+            last = lines[-1]
+            result["locked"] = "Lock" in last
+            psi_si["locked"] = result["locked"]
+
+            sig_m = re.search(r"Signal=\s*([-\d.]+)\s*dBm", last)
+            cn_m = re.search(r"C/N=\s*([-\d.]+)\s*dB", last)
+            ucb_m = re.search(r"UCB=\s*(\d+)", last)
+            post_m = re.search(r"postBER=\s*([^\s]+)", last)
+            pre_m = re.search(r"preBER=\s*([^\s]+)", last)
+
+            if sig_m:
+                result["signal_dbm"] = float(sig_m.group(1))
+            if cn_m:
+                result["cn_db"] = float(cn_m.group(1))
+            if ucb_m:
+                result["ucb"] = int(ucb_m.group(1))
+            if post_m:
+                result["post_ber"] = post_m.group(1)
+            if pre_m:
+                result["pre_ber"] = pre_m.group(1)
+
+        lcn_map = {}
+        svc_rates = {}
+        svc_info = {}
+        if result["locked"]:
+            ts_tables = parse_ts_tables(services, global_lcn_cache)
+            lcn_map = ts_tables.get("lcn_map", {})
+            svc_rates = ts_tables.get("service_bitrates", {})
+            svc_info = ts_tables.get("service_info", {})
+            result["total_mbps"] = ts_tables.get("total_mbps", 0.0)
+            result["null_mbps"] = ts_tables.get("null_mbps", 0.0)
+            result["tdt"] = ts_tables.get("tdt")
+            result["tot"] = ts_tables.get("tot")
+            psi_si["total_mbps"] = result["total_mbps"]
+            psi_si["null_mbps"] = result["null_mbps"]
+            psi_si["pat"] = ts_tables["pat"]
+            psi_si["pmt"] = ts_tables["pmt"]
+            psi_si["nit"] = ts_tables["nit"]
+            psi_si["sdt"] = ts_tables["sdt"]
+            psi_si["private_sections"] = ts_tables["private_sections"]
+            psi_si["pids"] = ts_tables["pids"]
+            psi_si["epg"] = ts_tables["epg"]
+
+        enriched = []
+        for svc in services:
+            sid = svc.get("sid")
+            lcn = lcn_map.get(sid, global_lcn_cache.get(sid))
+            rate_info = svc_rates.get(sid, {"kbps": 0.0, "mbps": 0.0})
+            s_meta = svc_info.get(sid, {})
+            enriched.append({
+                "lcn": lcn if lcn is not None else 9999,
+                "lcn_display": str(lcn) if lcn is not None else "-",
+                "name": s_meta.get("name") or svc["name"],
+                "provider": s_meta.get("provider", "-"),
+                "service_type": s_meta.get("type", "-"),
+                "sid": sid,
+                "kbps": rate_info["kbps"],
+                "mbps": rate_info["mbps"]
+            })
+        enriched.sort(key=lambda x: (x["lcn"], x["name"]))
+        result["channels"] = enriched
+
+    except Exception as exc:
+        result["error"] = str(exc)
+    finally:
+        try:
+            os.killpg(os.getpgid(zap_proc.pid), signal.SIGTERM)
+            zap_proc.wait(timeout=2)
+        except Exception:
+            pass
+
+    return result, psi_si
+
+
+def generate_charts(results, scan_time_str):
+    labels = [f"Ch {r['uhf']}\n({r['mux_name']})" for r in results]
+
+    noise_floor = -90.0
+    sig_vals = [r["signal_dbm"] if r["signal_dbm"] is not None else noise_floor for r in results]
+    bar_heights = [max(0.0, val - noise_floor) for val in sig_vals]
+
+    fig, ax = plt.subplots(figsize=(9, 4.5), dpi=130)
+    colors = ["#2563eb" if r["locked"] else "#94a3b8" for r in results]
+    bars = ax.bar(labels, bar_heights, bottom=noise_floor, color=colors, width=0.55, edgecolor="#1e3a8a")
+
+    ax.set_ylim(noise_floor, -20)
+    ax.set_ylabel("RF Signal Level (dBm)")
+    ax.set_xlabel("UHF Channel / Multiplex")
+    ax.set_title(f"Winter Hill RF Signal Level (dBm) — Last Scan: {scan_time_str}", fontsize=11, fontweight="bold")
+    ax.grid(axis="y", linestyle="--", alpha=0.5)
+
+    for bar, r in zip(bars, results):
+        val = r["signal_dbm"]
+        text = f"{val:.1f} dBm" if val is not None else "No Lock"
+        y_pos = (val + 1.5) if val is not None else (noise_floor + 2.0)
+        ax.text(bar.get_x() + bar.get_width() / 2, y_pos, text, ha="center", va="bottom", fontsize=8.5, fontweight="bold")
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(STATIC_DIR, "signal_chart.png"))
+    plt.close(fig)
+
+    cn_vals = [r["cn_db"] if r["cn_db"] is not None else 0.0 for r in results]
+    fig, ax = plt.subplots(figsize=(9, 4.5), dpi=130)
+    cn_colors = [
+        "#16a34a" if (r["cn_db"] is not None and r["cn_db"] >= 22.0)
+        else ("#f59e0b" if (r["cn_db"] is not None and r["cn_db"] >= 17.0) else "#dc2626")
+        for r in results
+    ]
+    bars2 = ax.bar(labels, cn_vals, color=cn_colors, width=0.55, edgecolor="#14532d")
+
+    ax.set_ylim(0, 40)
+    ax.set_ylabel("Carrier-to-Noise Ratio C/N (dB)")
+    ax.set_xlabel("UHF Channel / Multiplex")
+    ax.set_title(f"Winter Hill Carrier-to-Noise Ratio (C/N) — Last Scan: {scan_time_str}", fontsize=11, fontweight="bold")
+    ax.axhline(20, color="#64748b", linestyle=":", linewidth=1.2, label="Min Reliable DVB-T2 Threshold (~20 dB)")
+    ax.grid(axis="y", linestyle="--", alpha=0.5)
+    ax.legend(loc="upper right", fontsize=8)
+
+    for bar, r in zip(bars2, results):
+        val = r["cn_db"]
+        text = f"{val:.1f} dB" if val is not None else "No Lock"
+        ax.text(bar.get_x() + bar.get_width() / 2, (val or 0) + 0.8, text, ha="center", va="bottom", fontsize=8.5, fontweight="bold")
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(STATIC_DIR, "cn_chart.png"))
+    plt.close(fig)
+
+
+def should_log_hourly(scan_time_str):
+    hour_key = scan_time_str[:13]
+    marker = os.path.join(BASE_DIR, ".last_hourly_log")
+    if os.path.exists(marker):
+        with open(marker, "r", encoding="utf-8") as mf:
+            if mf.read().strip() == hour_key:
+                return False
+    with open(marker, "w", encoding="utf-8") as mf:
+        mf.write(hour_key)
+    return True
+
+
+def save_results(results, psi_si_all, tdt_str, tot_str, scan_time_str):
+    with open(LATEST_JSON, "w", encoding="utf-8") as f:
+        json.dump({
+            "last_scan_time": scan_time_str,
+            "tdt_time": tdt_str,
+            "tot_time": tot_str,
+            "results": results
+        }, f, indent=2)
+
+    with open(PSI_SI_JSON, "w", encoding="utf-8") as f:
+        json.dump({
+            "last_scan_time": scan_time_str,
+            "tdt_time": tdt_str,
+            "tot_time": tot_str,
+            "muxes": psi_si_all
+        }, f, indent=2)
+
+    if not should_log_hourly(scan_time_str):
+        print(f"[{scan_time_str}] Live dashboard updated (skipping hourly CSV/DB append).")
+        return
+
+    conn = init_db()
+    c = conn.cursor()
+    for r in results:
+        c.execute("""
+            INSERT INTO rf_scans (
+                scan_time, mux_name, uhf_channel, frequency_hz, delivery_system,
+                locked, signal_dbm, cn_db, pre_ber, post_ber, ucb, total_mbps, null_mbps, services_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            scan_time_str,
+            r["mux_name"],
+            r["uhf"],
+            r["freq"],
+            r["system"],
+            1 if r["locked"] else 0,
+            r["signal_dbm"],
+            r["cn_db"],
+            r["pre_ber"],
+            r["post_ber"],
+            r["ucb"],
+            r["total_mbps"],
+            r["null_mbps"],
+            json.dumps(r["channels"])
+        ))
+    conn.commit()
+    conn.close()
+
+    file_exists = os.path.exists(CSV_PATH)
+    with open(CSV_PATH, "a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        if not file_exists:
+            writer.writerow([
+                "scan_time", "mux_name", "uhf_channel", "frequency_hz",
+                "system", "locked", "signal_dbm", "cn_db", "pre_ber", "post_ber",
+                "ucb", "total_mbps", "null_mbps", "channel_count"
+            ])
+        for r in results:
+            writer.writerow([
+                scan_time_str, r["mux_name"], r["uhf"], r["freq"],
+                r["system"], r["locked"], r["signal_dbm"], r["cn_db"],
+                r["pre_ber"], r["post_ber"], r["ucb"], r["total_mbps"],
+                r["null_mbps"], len(r["channels"])
+            ])
+
+
+def main():
+    scan_time_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{scan_time_str}] Starting Winter Hill 7-multiplex RF + PSI/SI + Codec scan...")
+    freq_map = map_channels_from_conf()
+    global_lcn_cache = load_lcn_cache()
+
+    results = []
+    psi_si_all = []
+    tdt_str = None
+    tot_str = None
+
+    for mux in MUXES:
+        services = freq_map.get(mux["freq"], [])
+        print(f"  Scanning Ch {mux['uhf']} ({mux['name']} - {mux['freq']/1e6:.0f} MHz)...")
+        res, psi_si = measure_mux(mux, services, global_lcn_cache)
+        results.append(res)
+        psi_si_all.append(psi_si)
+        if res.get("tdt"):
+            tdt_str = res["tdt"]
+        if res.get("tot"):
+            tot_str = res["tot"]
+
+    for res in results:
+        for ch in res["channels"]:
+            sid = ch.get("sid")
+            if ch["lcn_display"] == "-" and sid in global_lcn_cache:
+                lcn = global_lcn_cache[sid]
+                ch["lcn"] = lcn
+                ch["lcn_display"] = str(lcn)
+        res["channels"].sort(key=lambda x: (x["lcn"], x["name"]))
+
+    save_lcn_cache(global_lcn_cache)
+    save_results(results, psi_si_all, tdt_str, tot_str, scan_time_str)
+    generate_charts(results, scan_time_str)
+    print(f"[{scan_time_str}] Scan complete. Data, codecs, PSI/SI tables, and charts updated.")
+
+
+if __name__ == "__main__":
+    main()

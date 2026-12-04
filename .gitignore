@@ -1,0 +1,8 @@
+# Live data, logs, and caches (keep private on Pi)
+*.db
+*.csv
+*.log
+*.json
+*.png
+.last_hourly_log
+__pycache__/
