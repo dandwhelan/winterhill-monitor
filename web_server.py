@@ -573,7 +573,7 @@ def page_about():
     <div class="card about-section">
         <h2>System Architecture &amp; How It Works</h2>
         <p>
-            This monitoring station continuously tracks live UHF DVB-T and DVB-T2 multiplexes broadcast from the <strong>Winter Hill Transmitting Station</strong> (Lancashire, UK). It runs autonomously on a <strong>Raspberry Pi 5</strong> fitted with an NVMe SSD and an official <strong>Raspberry Pi TV HAT</strong> (built around the Sony CXD2880 silicon demodulator, interfaced over the Pi's 50 MHz SPI bus).
+            This monitoring station continuously tracks live UHF DVB-T and DVB-T2 multiplexes broadcast from the <strong>Winter Hill Transmitting Station</strong> (Lancashire, UK). It runs autonomously on a <strong>Raspberry Pi 5</strong> running <strong>Raspberry Pi OS Lite (64-bit, Debian 13 Trixie, Linux 6.18)</strong>, fitted with an NVMe SSD and an official <strong>Raspberry Pi TV HAT</strong> (built around the Sony CXD2880 silicon demodulator, interfaced over the Pi's 50 MHz SPI bus).
         </p>
         <p>
             Every 10 minutes, a scheduled background scanner sweeps all 7 active Winter Hill UHF channels (<code>Ch 29 COM4</code>, <code>Ch 31 COM5</code>, <code>Ch 32 BBC A</code>, <code>Ch 34 D3&amp;4</code>, <code>Ch 35 BBC B HD</code>, <code>Ch 37 COM6</code>, and <code>Ch 40 Local TV</code>). For each multiplex, the system locks the RF carrier, samples physical-layer signal quality, captures a raw 188-byte MPEG-2 Transport Stream slice, parses the broadcast PSI/SI tables, probes elementary audio/video stream codecs, and updates the live web dashboard and hourly historical logs.
@@ -618,6 +618,10 @@ def page_about():
             <li>
                 <strong>Python HTTP Dashboard &amp; Cloudflare Tunnel:</strong>
                 A lightweight, dependency-free Python web server (<code>web_server.py</code>) renders the multi-tab interface and serves live data over an encrypted outbound <strong>Cloudflare Tunnel</strong>, keeping the host Raspberry Pi completely isolated with zero open inbound router ports.
+            </li>
+            <li>
+                <strong>Source Code &amp; Documentation:</strong>
+                Full project code and architecture notes are published on GitHub at <a href="https://github.com/petew-uk/winterhill-monitor" target="_blank" rel="noopener">github.com/petew-uk/winterhill-monitor</a>.
             </li>
         </ul>
     </div>"""
