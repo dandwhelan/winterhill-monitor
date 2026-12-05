@@ -18,8 +18,9 @@ PSI_SI_JSON = os.path.join(STATIC_DIR, "psi_si.json")
 ACCESS_LOG = os.path.join(BASE_DIR, "access.log")
 
 # cloudflared runs on the same host, so listen on loopback only by default.
-# Set WINTERHILL_BIND=0.0.0.0 to expose the dashboard on the LAN as before.
-BIND_HOST = os.environ.get("WINTERHILL_BIND", "127.0.0.1")
+# Listens on every interface (the LAN dashboard) by default; set
+# WINTERHILL_BIND=127.0.0.1 to keep it on this machine only, e.g. behind a proxy.
+BIND_HOST = os.environ.get("WINTERHILL_BIND", "0.0.0.0")
 BIND_PORT = int(os.environ.get("WINTERHILL_PORT", "8080"))
 
 # Only these files are ever served from /static/.

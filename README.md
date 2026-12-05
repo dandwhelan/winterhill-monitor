@@ -22,7 +22,7 @@ Optional environment variables:
 | Variable | Used by | Default | Meaning |
 |---|---|---|---|
 | `WINTERHILL_CAPTURE_SECONDS` | `scanner.py` | `8.5` | How long to record each multiplex. Raise it to catch tables that repeat less often. Values are clamped to 1–60 s. |
-| `WINTERHILL_BIND` | `web_server.py` | `127.0.0.1` | Address the dashboard listens on. Set `0.0.0.0` for direct LAN access. |
+| `WINTERHILL_BIND` | `web_server.py` | `0.0.0.0` | Address the dashboard listens on. Set `127.0.0.1` to keep it on the Pi only (e.g. behind a reverse proxy). |
 | `WINTERHILL_PORT` | `web_server.py` | `8080` | Port the dashboard listens on. |
 
 Each multiplex's capture time adds to the sweep, on top of tuning and probing, so a sweep of all 7 multiplexes must still finish within the 10-minute interval.
